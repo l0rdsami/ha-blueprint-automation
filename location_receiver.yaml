@@ -7,12 +7,31 @@ blueprint:
     webhook_id:
       name: Webhook ID
       description: The unique secret ID used in the URL.
+    allowed_dev_ids:
+      name: Allowed dev_ids
+      description: >-
+        Only requests whose dev_id is in this list update a tracker.
+        Empty list = every request is rejected.
+      default: []
+      selector:
+        text:
+          multiple: true
 
 trigger:
   - platform: webhook
     webhook_id: !input webhook_id
     allowed_methods: [POST]
     local_only: false
+
+variables:
+  allowed: !input allowed_dev_ids
+
+condition:
+  - condition: template
+    value_template: >-
+      {{ trigger.json is defined and trigger.json is mapping
+         and trigger.json.dev_id in allowed
+         and trigger.json.lat | is_number and trigger.json.long | is_number }}
 
 action:
   - service: device_tracker.see

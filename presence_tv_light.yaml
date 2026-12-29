@@ -20,6 +20,10 @@ blueprint:
     unavailable and missing entities never count as an empty room. Buffering does
     not count as the TV stopping. Media-player errors do not stop lighting.
     Optional TV/couch inputs may be left empty.
+
+
+    Returning to the couch can undo an automatic pause. It is recognised by the TV
+    pausing right after the couch emptied, so a pause made before getting up stays.
   homeassistant:
     min_version: 2024.8.0
   domain: automation
@@ -46,6 +50,49 @@ blueprint:
           filter:
             - domain: binary_sensor
               device_class: [occupancy, motion]
+    couch_wait:
+      name: Couch Wait Time (seconds)
+      description: >
+        How long the couch must be empty before the TV is paused. Raise it if the
+        sensor loses people who sit still.
+      default: 2
+      selector:
+        number: {min: 1, max: 600, step: 1, unit_of_measurement: s, mode: slider}
+    couch_count_sensor:
+      name: Couch People Count (optional)
+      description: >
+        Number of people on the couch. Also pauses when one person gets up while
+        others stay seated.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+    room_count_sensor:
+      name: Room People Count (optional)
+      description: >
+        Number of people in the whole room, couch included. Tells someone getting up
+        (still counted in the room) from a person the sensor lost (missing from both
+        counts), which does not pause. Without it, every drop of the couch count pauses.
+      default: ''
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+    person_left_wait:
+      name: Person Left Wait Time (seconds)
+      description: How long a changed couch count must last before it pauses or resumes.
+      default: 2
+      selector:
+        number: {min: 1, max: 60, step: 1, unit_of_measurement: s, mode: slider}
+    resume_window:
+      name: Resume Window (seconds)
+      description: >
+        Resume the TV when people return to the couch within this time after an
+        automatic pause. 0 never resumes.
+      default: 0
+      selector:
+        number: {min: 0, max: 3600, step: 10, unit_of_measurement: s, mode: slider}
     tv_entity:
       name: TV / Media Player (optional)
       description: Media player for the room. Leave empty to disable TV mode.
@@ -145,6 +192,10 @@ variables:
   presence_sensors: !input presence_sensors
   tv_entity: !input tv_entity
   couch_sensor: !input couch_sensor
+  couch_wait: !input couch_wait
+  room_count_sensor: !input room_count_sensor
+  person_left_wait: !input person_left_wait
+  resume_window: !input resume_window
   dim_scene: !input dim_scene
   bright_day_scene: !input bright_day_scene
   bright_night_scene: !input bright_night_scene
@@ -181,8 +232,19 @@ trigger:
   - platform: template
     value_template: "{{ _couch_sensor != '' and is_state(_couch_sensor, 'off') }}"
     for:
-      seconds: 2
+      seconds: !input couch_wait
     id: couch_left
+  - platform: template
+    value_template: "{{ _couch_sensor != '' and is_state(_couch_sensor, 'on') }}"
+    for:
+      seconds: 2
+    id: couch_back
+  - platform: state
+    entity_id: !input couch_count_sensor
+    to: ~
+    for:
+      seconds: !input person_left_wait
+    id: couch_count
   - platform: time
     at: !input day_start
     id: day_switch
@@ -202,6 +264,30 @@ condition:
       {{ trigger.id != 'couch_left'
          or (tv_entity != '' and is_state(tv_entity, 'playing')
              and couch_sensor != '' and is_state(couch_sensor, 'off')) }}
+  - condition: template
+    value_template: >
+      {% if trigger.id not in ['couch_back', 'couch_count'] %}true
+      {% elif trigger.from_state is none or trigger.to_state is none %}false
+      {% else %}
+        {% set old, new = trigger.from_state, trigger.to_state %}
+        {% set counted = trigger.id == 'couch_count' %}
+        {% if counted and not (is_number(old.state) and is_number(new.state)
+              and old.state | float >= 1 and new.state | float >= 1) %}false
+        {% elif counted and new.state | float < old.state | float %}
+          {{ tv_entity != '' and is_state(tv_entity, 'playing')
+             and (room_count_sensor == ''
+                  or states(room_count_sensor) | float(0) > new.state | float) }}
+        {% elif not counted and old.state != 'off' %}false
+        {% elif tv_entity == '' or not is_state(tv_entity, 'paused') %}false
+        {% else %}
+          {% set tv = states[tv_entity] %}
+          {% set paused = as_timestamp(tv.last_changed) %}
+          {% set wait = (person_left_wait if counted else couch_wait) | float %}
+          {{ tv.context.user_id is none
+             and as_timestamp(now()) - paused <= resume_window | float
+             and 0 < paused - as_timestamp(old.last_changed) <= wait + 10 }}
+        {% endif %}
+      {% endif %}
   - condition: template
     value_template: >
       {{ trigger.id != 'tv_stopped'
@@ -371,8 +457,19 @@ action:
             data:
               transition: !input ramp_up_transition
 
-      # Left the couch during playback.
-      - conditions: "{{ trigger.id == 'couch_left' }}"
+      # Back on the couch after an automatic pause; tv_started restores the scene.
+      - conditions: >
+          {{ trigger.id == 'couch_back'
+             or (trigger.id == 'couch_count'
+                 and trigger.to_state.state | float > trigger.from_state.state | float) }}
+        sequence:
+          - action: media_player.media_play
+            continue_on_error: true
+            target:
+              entity_id: "{{ tv_entity }}"
+
+      # Somebody left the couch during playback.
+      - conditions: "{{ trigger.id in ['couch_left', 'couch_count'] }}"
         sequence:
           - action: media_player.media_pause
             continue_on_error: true

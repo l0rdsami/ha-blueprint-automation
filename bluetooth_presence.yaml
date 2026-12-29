@@ -39,47 +39,45 @@ variables:
   macs: !input bluetooth_macs
   targets: !input target_device_trackers
 
-  match: >
-    {%- for i in range(macs | length) -%}
-      {%- set mac = macs[i] | lower -%}
+  matches: >
+    {%- set ns = namespace(items=[]) -%}
+    {%- for i in range(macs | length) if macs | length == targets | length -%}
+      {%- set mac = macs[i] | trim | lower -%}
       {%- for person in people -%}
         {%- set source = state_attr(person, 'source') -%}
-        {%- if source -%}
+        {%- set device = source and device_id(source) -%}
+        {%- if mac and device -%}
           {%- set sensors =
-            device_entities(device_id(source))
+            device_entities(device)
             | select('match', '.*bluetooth_connection$')
             | list -%}
           {%- if sensors | length > 0 -%}
             {%- set devices =
               state_attr(sensors | first, 'connected_paired_devices') or [] -%}
             {%- if mac in (devices | join | lower) -%}
-              {{ person }}|{{ mac }}|{{ targets[i] }}
+              {%- set ns.items = ns.items + [dict(person=person, target=targets[i])] -%}
               {%- break -%}
             {%- endif -%}
           {%- endif -%}
         {%- endif -%}
       {%- endfor -%}
-      {%- if match is defined and match | length > 0 -%}{%- break -%}{%- endif -%}
     {%- endfor -%}
-
-condition:
-  - condition: template
-    value_template: "{{ match | length > 0 }}"
+    {{ ns.items }}
 
 action:
-  - variables:
-      person: "{{ match.split('|')[0] }}"
-      mac: "{{ match.split('|')[1] }}"
-      target: "{{ match.split('|')[2] }}"
-      lat: "{{ state_attr(person, 'latitude') }}"
-      lon: "{{ state_attr(person, 'longitude') }}"
-      acc: "{{ state_attr(person, 'gps_accuracy') or 50 }}"
-
-  - service: device_tracker.see
-    data:
-      dev_id: "{{ target.split('.')[-1] }}"
-      gps:
-        - "{{ lat }}"
-        - "{{ lon }}"
-      gps_accuracy: "{{ acc }}"
-      source_type: gps
+  - repeat:
+      for_each: "{{ matches }}"
+      sequence:
+        - variables:
+            lat: "{{ state_attr(repeat.item.person, 'latitude') }}"
+            lon: "{{ state_attr(repeat.item.person, 'longitude') }}"
+        - if: "{{ lat is number and lon is number }}"
+          then:
+            - service: device_tracker.see
+              data:
+                dev_id: "{{ repeat.item.target.split('.')[-1] }}"
+                gps:
+                  - "{{ lat }}"
+                  - "{{ lon }}"
+                gps_accuracy: "{{ state_attr(repeat.item.person, 'gps_accuracy') or 50 }}"
+                source_type: gps

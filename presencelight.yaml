@@ -184,7 +184,12 @@ trigger:
     event: start
     id: startup
 
-condition: []
+# Rechecks only affect activation. While vacant they must not restart the off delay.
+condition:
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'recheck' or
+         expand(presence_entities) | selectattr('state', 'eq', 'on') | list | length > 0 }}
 
 action:
   - alias: Pause helpers must all be explicitly off
@@ -277,6 +282,6 @@ action:
                 data:
                   transition: !input off_transition
 
-# No top-level activation conditions: every sensor change must cancel a pending off.
+# Every presence or pause change must cancel a pending off.
 mode: restart
 max_exceeded: silent
